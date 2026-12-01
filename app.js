@@ -306,6 +306,114 @@ async function fetchAllOrders(query = '') {
     return { orders }
 }
 
+// Squarespace money fields look like { value: "45.00", currency: "USD" }.
+// Add them up in whole cents so totals never pick up floating point drift.
+function cents(money) {
+    return Math.round(Number(money?.value ?? 0) * 100)
+}
+
+const dollars = (amountInCents) => amountInCents / 100
+
+function emptyTally() {
+    return { orders: 0, subtotal: 0, discounts: 0, shipping: 0, tax: 0, total: 0, refunded: 0 }
+}
+
+function addToTally(tally, order) {
+    tally.orders += 1
+    tally.subtotal += cents(order.subtotal)
+    tally.discounts += cents(order.discountTotal)
+    tally.shipping += cents(order.shippingTotal)
+    tally.tax += cents(order.taxTotal)
+    tally.total += cents(order.grandTotal)
+    tally.refunded += cents(order.refundedTotal)
+}
+
+function tallyInDollars(tally) {
+    return Object.fromEntries(Object.entries(tally).map(([key, value]) =>
+        [key, key === 'orders' ? value : dollars(value)]))
+}
+
+// Money totals for one season, excluding canceled orders: overall, orders that
+// used a discount, fulfilled vs. not yet, revenue by kind of item, and a
+// breakdown per discount/promo code (an order with two codes counts under each).
+app.get('/api/financials', async (req, res) => {
+    const requestedSeason = req.query.season
+
+    if (requestedSeason !== undefined && !isValidSeason(requestedSeason)) {
+        return res.status(400).json({ error: 'Invalid season' })
+    }
+
+    try {
+        const { orders, errorStatus, errorMessage } = await fetchAllOrders()
+
+        if (errorStatus) {
+            return res.status(errorStatus).json({ error: errorMessage })
+        }
+
+        const seasons = [...new Set(orders.map(order => seasonOf(order.createdOn)))].sort().reverse()
+        const season = requestedSeason ?? (seasons[0] || seasonOf(new Date().toISOString()))
+
+        const overall = emptyTally()
+        const withDiscounts = emptyTally()
+        const withoutDiscounts = emptyTally()
+        const fulfilled = emptyTally()
+        const unfulfilled = emptyTally()
+        const byCategory = {
+            tree: { quantity: 0, sales: 0 },
+            planting: { quantity: 0, sales: 0 },
+            guard: { quantity: 0, sales: 0 }
+        }
+        const byCode = {}
+
+        for (const order of orders) {
+            if (seasonOf(order.createdOn) !== season || order.fulfillmentStatus === 'CANCELED') continue
+
+            addToTally(overall, order)
+            addToTally(order.fulfillmentStatus === 'FULFILLED' ? fulfilled : unfulfilled, order)
+
+            const lines = order.discountLines ?? []
+            const discounted = lines.length > 0 || cents(order.discountTotal) > 0
+            addToTally(discounted ? withDiscounts : withoutDiscounts, order)
+
+            for (const item of order.lineItems) {
+                const bucket = byCategory[itemKind(item.productName)]
+                bucket.quantity += item.quantity
+                bucket.sales += cents(item.unitPricePaid) * item.quantity
+            }
+
+            const codesOnOrder = new Map()
+            for (const line of lines) {
+                const code = line.promoCode || line.name || 'Discount'
+                codesOnOrder.set(code, (codesOnOrder.get(code) ?? 0) + cents(line.amount))
+            }
+            for (const [code, discount] of codesOnOrder) {
+                byCode[code] ??= { code, orders: 0, discounts: 0, total: 0 }
+                byCode[code].orders += 1
+                byCode[code].discounts += discount
+                byCode[code].total += cents(order.grandTotal)
+            }
+        }
+
+        res.json({
+            season,
+            seasons,
+            overall: tallyInDollars(overall),
+            withDiscounts: tallyInDollars(withDiscounts),
+            withoutDiscounts: tallyInDollars(withoutDiscounts),
+            fulfilled: tallyInDollars(fulfilled),
+            unfulfilled: tallyInDollars(unfulfilled),
+            byCategory: Object.fromEntries(Object.entries(byCategory).map(([kind, v]) =>
+                [kind, { quantity: v.quantity, sales: dollars(v.sales) }])),
+            byCode: Object.values(byCode)
+                .map(({ code, orders, discounts, total }) => ({ code, orders, discounts: dollars(discounts), total: dollars(total) }))
+                .sort((a, b) => b.total - a.total)
+        })
+    } catch (error) {
+        console.error(error)
+        res.status(500).json({ error: 'Server error fetching financial data' })
+    }
+})
+
 // Per-season sales stats plus a per-product breakdown, ranked most to least sold
 app.get('/api/sales', async (req, res) => {
     const requestedSeason = req.query.season
